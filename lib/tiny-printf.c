@@ -202,7 +202,7 @@ static int _vprintf(struct printf_info *info, const char *fmt, va_list va)
 	char ch;
 	char *p;
 	unsigned long num;
-	char buf[12];
+	char buf[24];
 	unsigned long div;
 
 	while ((ch = *(fmt++))) {
@@ -211,7 +211,7 @@ static int _vprintf(struct printf_info *info, const char *fmt, va_list va)
 		} else {
 			bool lz = false;
 			int width = 0;
-			bool islong = false;
+			int islong = 0;
 
 			ch = *(fmt++);
 			if (ch == '-')
@@ -231,7 +231,11 @@ static int _vprintf(struct printf_info *info, const char *fmt, va_list va)
 			}
 			if (ch == 'l') {
 				ch = *(fmt++);
-				islong = true;
+				islong = 1;
+				if (ch == 'l') {
+					ch = *(fmt++);
+					islong = 2;
+				}
 			}
 
 			info->bf = buf;
@@ -246,7 +250,9 @@ static int _vprintf(struct printf_info *info, const char *fmt, va_list va)
 			case 'i':
 				div = 1000000000;
 				if (islong) {
-					num = va_arg(va, unsigned long);
+					num = (islong == 2) ?
+						(unsigned long)va_arg(va, unsigned long long) :
+						va_arg(va, unsigned long);
 					if (sizeof(long) > 4)
 						div *= div * 10;
 				} else {
@@ -255,10 +261,10 @@ static int _vprintf(struct printf_info *info, const char *fmt, va_list va)
 
 				if (ch != 'u') {
 					if (islong && (long)num < 0) {
-						num = -(long)num;
+						num = -num;
 						out(info, '-');
 					} else if (!islong && (int)num < 0) {
-						num = -(int)num;
+						num = (unsigned int)(-(unsigned int)num);
 						out(info, '-');
 					}
 				}
@@ -281,11 +287,14 @@ static int _vprintf(struct printf_info *info, const char *fmt, va_list va)
 						fmt++;
 					break;
 				}
-				islong = true;
+				islong = 1;
 				/* no break */
+			case 'X':
 			case 'x':
 				if (islong) {
-					num = va_arg(va, unsigned long);
+					num = (islong == 2) ?
+						(unsigned long)va_arg(va, unsigned long long) :
+						va_arg(va, unsigned long);
 					div = 1UL << (sizeof(long) * 8 - 4);
 				} else {
 					num = va_arg(va, unsigned int);

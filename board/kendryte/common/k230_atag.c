@@ -68,6 +68,19 @@ void setup_k230_rtapp_tag(uint64_t size, uint64_t load_address)
 	params = tag_next(params);
 }
 
+void setup_k230_ota_tag(const struct tag_k230_ota *ota)
+{
+	if (!ota)
+		return;
+
+	params->hdr.tag = ATAG_K230_OTA;
+	params->hdr.size = tag_size(tag_k230_ota);
+
+	memcpy(&params->u.k230_ota, ota, sizeof(*ota));
+
+	params = tag_next(params);
+}
+
 void setup_end_tag(void)
 {
 	struct tag *tag;

@@ -30,6 +30,8 @@ ifndef CONFIG_KBURN
 obj-y += k230_boot.o
 obj-y += k230_atag.o
 obj-y += k230_gpio.o
+obj-y += k230_wdt.o
+obj-y += k230_ota.o
 endif
 
 ifdef CONFIG_SPL_BUILD

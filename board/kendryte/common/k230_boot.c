@@ -53,6 +53,7 @@
 #include "secure_boot_config_autogen.h"
 
 #include "k230_atag.h"
+#include "k230_ota.h"
 
 #include "kendryte/pufs/pufs_ecp/pufs_ecp.h"
 #include "kendryte/pufs/pufs_hmac/pufs_hmac.h"
@@ -66,8 +67,6 @@
 #define K230_TOC_SECTOR        (K230_TOC_OFFSET / 512)
 #define K230_TOC_MAX_ENTRIES   16
 #define K230_TOC_ENTRY_SIZE    64
-
-#define OTA_META_MAGIC         0x4f544156u  /* 'OTAV' */
 
 #define K230_BOOT_CORE_SHIFT        (0x1)
 #define K230_BOOT_CORE_MASK         (0x3 << K230_BOOT_CORE_SHIFT) 
@@ -105,13 +104,8 @@ static struct blk_desc *pblk_desc;
 #define K230_DOWNSTREAM_SM4_KEY_SLOT	OTPKEY_5
 #define K230_DOWNSTREAM_SM2_HASH_SLOT	OTPKEY_9
 
-struct ota_slot_meta {
-    uint32_t magic;
-    uint32_t version;
-    uint32_t crc32;
-    uint32_t reserved;
-    uint8_t  padding[512 - 16];
-} __attribute__((packed));
+static struct tag_k230_ota g_boot_ota_tag;
+static bool g_boot_ota_tag_valid;
 
 unsigned long k230_get_encrypted_image_load_addr(void)
 {
@@ -609,7 +603,7 @@ static int k230_read_mmc(uint64_t offset, size_t len, void *buf)
 #endif
 
 #if defined(CONFIG_SPI_FLASH) && (!defined(CONFIG_SPL_BUILD) || defined(CONFIG_SPL_SPI_FLASH_SUPPORT))
-static int k230_read_spi_nor(uint64_t offset, uint64_t limit, size_t len, void *buf)
+static struct spi_flash *k230_get_spi_nor(void)
 {
     static struct spi_flash *flash;
 
@@ -624,7 +618,7 @@ static int k230_read_spi_nor(uint64_t offset, uint64_t limit, size_t len, void *
                         CONFIG_SF_DEFAULT_CS, &dev);
         if (ret) {
             printf("%s: SPI NOR probe failed: %d\n", __func__, ret);
-            return ret;
+            return NULL;
         }
         flash = dev_get_uclass_priv(dev);
 #else
@@ -633,9 +627,19 @@ static int k230_read_spi_nor(uint64_t offset, uint64_t limit, size_t len, void *
 #endif
         if (!flash) {
             printf("%s: SPI NOR probe failed\n", __func__);
-            return -ENODEV;
+            return NULL;
         }
     }
+
+    return flash;
+}
+
+static int k230_read_spi_nor(uint64_t offset, uint64_t limit, size_t len, void *buf)
+{
+    struct spi_flash *flash = k230_get_spi_nor();
+
+    if (!flash)
+        return -ENODEV;
 
     if (limit > flash->size)
         limit = flash->size;
@@ -648,9 +652,80 @@ static int k230_read_spi_nor(uint64_t offset, uint64_t limit, size_t len, void *
 
     return spi_flash_read(flash, (u32)offset, len, buf);
 }
+
+static int k230_write_spi_nor(uint64_t offset, uint64_t limit, size_t len, const void *buf)
+{
+    struct spi_flash *flash = k230_get_spi_nor();
+    size_t erase_len;
+    int ret;
+
+    if (!flash || !flash->sector_size)
+        return -ENODEV;
+
+    if (limit > flash->size)
+        limit = flash->size;
+    if (offset % flash->sector_size) {
+        printf("%s: unaligned NOR write off=0x%llx sector=0x%x\n",
+               __func__, offset, flash->sector_size);
+        return -EINVAL;
+    }
+    erase_len = roundup(len, flash->sector_size);
+    if (offset > limit || erase_len > limit - offset) {
+        printf("%s: NOR write out of bounds: off=0x%llx erase=0x%lx limit=0x%llx\n",
+               __func__, offset, (ulong)erase_len, limit);
+        return -EINVAL;
+    }
+
+    ret = spi_flash_erase(flash, (u32)offset, erase_len);
+    if (ret) {
+        printf("%s: NOR erase failed at 0x%llx: %d\n", __func__, offset, ret);
+        return ret;
+    }
+
+    ret = spi_flash_write(flash, (u32)offset, len, buf);
+    if (ret) {
+        printf("%s: NOR write failed at 0x%llx: %d\n", __func__, offset, ret);
+        return ret;
+    }
+
+    return 0;
+}
 #endif
 
 #if defined(CONFIG_MTD_SPI_NAND)
+#define K230_NAND_MARKER_READ_TRIES 3
+
+/*
+ * Bad-block marker of the block at blk as every boot and the kernel OTA
+ * backend see it: OOB bytes 0 and 1 of its first page, read raw. Returns 1 if
+ * bad, 0 if good, <0 if it stays unreadable after K230_NAND_MARKER_READ_TRIES
+ * reads. An unreadable marker is an error, never "bad": skipping a good block
+ * would shift the block mapping of the whole region. Unlike mtd_block_isbad()
+ * this also ignores the RAM BBT, which marks a block worn even when its marker
+ * could not be written.
+ */
+static int k230_spi_nand_marker_bad(struct mtd_info *mtd, uint64_t blk)
+{
+    int ret = -EIO;
+
+    for (int i = 0; i < K230_NAND_MARKER_READ_TRIES; i++) {
+        u8 marker[2] = { 0, 0 };
+        struct mtd_oob_ops op = {};
+
+        op.mode = MTD_OPS_RAW;
+        op.oobbuf = marker;
+        op.ooblen = sizeof(marker);
+        op.ooboffs = 0;
+        ret = mtd_read_oob(mtd, blk, &op);
+        if (!ret && op.oobretlen == sizeof(marker))
+            return (marker[0] != 0xFF || marker[1] != 0xFF) ? 1 : 0;
+        if (!ret)
+            ret = -EIO;
+    }
+
+    return ret;
+}
+
 /* Read exactly len bytes of data stored from a page-aligned offset, skipping
  * bad blocks, without reading at or beyond limit. Corrected bitflips are not
  * errors. */
@@ -679,9 +754,20 @@ static int k230_read_spi_nand(uint64_t offset, uint64_t limit, size_t len, void 
             ret = -EINVAL;
             goto out;
         }
-        if (mtd_is_aligned_with_block_size(mtd, offset) && mtd_block_isbad(mtd, offset)) {
-            offset += mtd->erasesize;
-            continue;
+        if (mtd_is_aligned_with_block_size(mtd, offset)) {
+            int bad = k230_spi_nand_marker_bad(mtd, offset);
+
+            /* Fail this read (the caller falls back) rather than guess */
+            if (bad < 0) {
+                printf("%s: bad-block marker unreadable at 0x%llx (%d)\n",
+                       __func__, offset, bad);
+                ret = bad;
+                goto out;
+            }
+            if (bad) {
+                offset += mtd->erasesize;
+                continue;
+            }
         }
 
         op.datbuf = dst;
@@ -700,6 +786,133 @@ static int k230_read_spi_nand(uint64_t offset, uint64_t limit, size_t len, void 
         offset += mtd->writesize;
         dst += op.len;
         len -= op.len;
+    }
+
+out:
+    put_mtd_device(mtd);
+    return ret;
+}
+
+/*
+ * Mark a block bad after a failed erase or program. Its data may only move to
+ * the next good block once the marker reads bad: every later boot (and the
+ * kernel) maps the region by the marker alone.
+ */
+static int k230_spi_nand_retire(struct mtd_info *mtd, uint64_t blk)
+{
+    int ret = mtd_block_markbad(mtd, blk);
+
+    if (k230_spi_nand_marker_bad(mtd, blk) == 1)
+        return 0;
+
+    printf("%s: could not mark NAND block 0x%llx bad (%d), not remapping it\n",
+           __func__, blk, ret);
+    return -EIO;
+}
+
+/*
+ * Erase and program len bytes from an erase-block-aligned offset, skipping
+ * bad blocks, without crossing limit. A block whose erase or program fails is
+ * retired and everything it was to hold is written to the next good block,
+ * as the kernel OTA NAND backend does.
+ */
+static int k230_write_spi_nand(uint64_t offset, uint64_t limit, size_t len, const void *buf)
+{
+    static u8 page_buf[4096] __aligned(ARCH_DMA_MINALIGN);
+    struct mtd_info *mtd = get_mtd_by_name(SPINAND_NAME);
+    const u8 *src = buf;
+    int ret = 0;
+
+    if (IS_ERR_OR_NULL(mtd))
+        return -ENODEV;
+    if (limit > mtd->size)
+        limit = mtd->size;
+    if (!mtd->writesize || mtd->writesize > sizeof(page_buf) ||
+        !mtd_is_aligned_with_block_size(mtd, offset)) {
+        printf("%s: invalid NAND write off=0x%llx page=0x%x blk=0x%x\n",
+               __func__, offset, mtd->writesize, mtd->erasesize);
+        ret = -EINVAL;
+        goto out;
+    }
+
+    while (len) {
+        struct erase_info ei;
+        const u8 *blk_src;
+        size_t blk_len, blk_left;
+        uint64_t blk;
+        bool failed = false;
+        int bad = 0;
+
+        /* Skip by the on-flash marker, as later boots will */
+        while (offset < limit && (bad = k230_spi_nand_marker_bad(mtd, offset)) == 1)
+            offset += mtd->erasesize;
+        if (bad < 0) {
+            printf("%s: bad-block marker read failed at 0x%llx (%d)\n",
+                   __func__, offset, bad);
+            ret = bad;
+            goto out;
+        }
+        if (offset >= limit || mtd->erasesize > limit - offset) {
+            printf("%s: NAND write reached partition end at 0x%llx\n", __func__, offset);
+            ret = -ENOSPC;
+            goto out;
+        }
+
+        memset(&ei, 0, sizeof(ei));
+        ei.mtd = mtd;
+        ei.addr = offset;
+        ei.len = mtd->erasesize;
+        ret = mtd_erase(mtd, &ei);
+        if (ret) {
+            printf("%s: NAND erase failed at 0x%llx (%d), marking bad\n",
+                   __func__, offset, ret);
+            if (k230_spi_nand_retire(mtd, offset)) {
+                ret = -EIO;
+                goto out;
+            }
+            offset += mtd->erasesize;
+            continue;
+        }
+
+        blk = offset;
+        blk_src = src;
+        blk_len = len;
+        blk_left = mtd->erasesize;
+        while (len && blk_left) {
+            struct mtd_oob_ops op = {};
+            size_t chunk = min_t(size_t, len, mtd->writesize);
+
+            memset(page_buf, 0xFF, mtd->writesize);
+            memcpy(page_buf, src, chunk);
+
+            op.mode = MTD_OPS_AUTO_OOB;
+            op.datbuf = page_buf;
+            op.len = mtd->writesize;
+            ret = mtd_write_oob(mtd, offset, &op);
+            if (ret || op.retlen != mtd->writesize) {
+                printf("%s: NAND program failed at 0x%llx (%d), marking block bad\n",
+                       __func__, offset, ret);
+                failed = true;
+                break;
+            }
+
+            offset += mtd->writesize;
+            src += chunk;
+            len -= chunk;
+            blk_left -= mtd->writesize;
+        }
+
+        if (failed) {
+            if (k230_spi_nand_retire(mtd, blk)) {
+                ret = -EIO;
+                goto out;
+            }
+            /* Start this block's share over in the next good block */
+            offset = blk + mtd->erasesize;
+            src = blk_src;
+            len = blk_len;
+            ret = 0;
+        }
     }
 
 out:
@@ -827,141 +1040,77 @@ static int k230_parse_toc(void *toc_buf)
 	return (toc.entry_count > 0) ? 0 : -7;
 }
 
-static int k230_read_meta_block(ulong offset, void *buf)
+static int k230_write_medium(uint64_t offset, uint64_t limit, size_t len, const void *buf)
 {
-#if defined(CONFIG_MMC)
+    if (offset > limit || len > limit - offset)
+        return -EINVAL;
+
+#if defined(CONFIG_MMC) && CONFIG_IS_ENABLED(MMC_WRITE)
     if ((BOOT_MEDIUM_SDIO0 == g_boot_medium) ||
         (BOOT_MEDIUM_SDIO1 == g_boot_medium)) {
-        lbaint_t sector;
-        lbaint_t cnt = 1;
+        lbaint_t start, blocks;
 
-        sector = offset / pblk_desc->blksz;
-        if (blk_dread(pblk_desc, sector, cnt, buf) != cnt) {
-            printf("%s: read meta block fail, off=0x%lx\n",
-                   __func__, offset);
-            return -1;
-        }
+        if (!pblk_desc || pblk_desc->blksz != BLKSZ || (offset % BLKSZ) || (len % BLKSZ))
+            return -EINVAL;
 
+        start = offset / BLKSZ;
+        blocks = len / BLKSZ;
+        if (start > pblk_desc->lba || blocks > pblk_desc->lba - start)
+            return -EINVAL;
+
+        if (blk_dwrite(pblk_desc, start, blocks, buf) != blocks)
+            return -EIO;
         return 0;
     }
 #endif
+#if defined(CONFIG_SPI_FLASH) && (!defined(CONFIG_SPL_BUILD) || defined(CONFIG_SPL_SPI_FLASH_SUPPORT))
+    if (g_boot_medium == BOOT_MEDIUM_NORFLASH)
+        return k230_write_spi_nor(offset, limit, len, buf);
+#endif
+#if defined(CONFIG_MTD_SPI_NAND)
+    if (g_boot_medium == BOOT_MEDIUM_NANDFLASH)
+        return k230_write_spi_nand(offset, limit, len, buf);
+#endif
 
-    return -1;
+    return -ENOSYS;
 }
 
-static ulong k230_get_ota_meta_offset(char slot)
+static void k230_fill_ota_storage_ops(struct k230_ota_storage_ops *ops)
 {
-    ulong base = 0;
-    ulong span = 0;
+    memset(ops, 0, sizeof(*ops));
+    ops->read = k230_read_medium;
+    ops->write = k230_write_medium;
 
     for (int i = 0; i < toc.entry_count; i++) {
         struct k230_toc_entry *e = &toc.entries[i];
 
         if (!strncmp(e->name, "ota_meta", sizeof(e->name))) {
-            base = (ulong)e->offset;
-            span = (ulong)e->size / 2;
+            uint64_t half = e->size / 2;
+            uint64_t align = BLKSZ;
+
+#if defined(CONFIG_SPI_FLASH) && (!defined(CONFIG_SPL_BUILD) || defined(CONFIG_SPL_SPI_FLASH_SUPPORT))
+            if (g_boot_medium == BOOT_MEDIUM_NORFLASH) {
+                struct spi_flash *flash = k230_get_spi_nor();
+                align = flash ? flash->sector_size : 0;
+            }
+#endif
+#if defined(CONFIG_MTD_SPI_NAND)
+            if (g_boot_medium == BOOT_MEDIUM_NANDFLASH) {
+                struct mtd_info *mtd = get_mtd_by_name(SPINAND_NAME);
+                align = IS_ERR_OR_NULL(mtd) ? 0 : mtd->erasesize;
+            }
+#endif
+            if (align && e->size >= 2 * align && !(e->offset % align) &&
+                !(half % align) && !(e->size % (2 * align))) {
+                ops->meta_base = e->offset;
+                ops->meta_half_size = half;
+            } else {
+                printf("K230 boot: ota_meta size/offset invalid for medium (off=0x%llx size=0x%llx align=0x%llx); booting read-only defaults\n",
+                       e->offset, e->size, align);
+            }
             break;
         }
     }
-
-    if (!base) {
-        printf("K230 boot: no 'ota_meta' entry in TOC\n");
-        return 0;
-    }
-
-    if (!span) {
-        printf("K230 boot: ota_meta partition size invalid\n");
-        return 0;
-    }
-
-    if (slot == 'B')
-        base += span;
-
-    return base;
-}
-
-static int k230_meta_read_slot(char slot, uint32_t *pver, bool *pvalid)
-{
-    struct ota_slot_meta *meta;
-    uint32_t crc_cal, crc_img;
-    ulong off;
-    int ret = 0;
-
-    if ((NULL == pver) || (NULL == pvalid)) {
-        ret = -1;
-        printf("invalid para\n");
-        goto out;
-    }
-
-    off = k230_get_ota_meta_offset(slot);
-    if (!off) {
-        ret = -1;
-        goto out;
-    }
-
-    meta = (struct ota_slot_meta *)k230_get_encrypted_image_load_addr();
-    ret = k230_read_meta_block(off, meta);
-    if (ret) {
-        goto out;
-    }
-
-    if (meta->magic != OTA_META_MAGIC) {
-        ret = -1;
-        goto out;
-    }
-
-    crc_img = meta->crc32;
-    meta->crc32 = 0;
-    crc_cal = crc32(0, (const unsigned char *)meta, sizeof(*meta));
-    if (crc_cal != crc_img) {
-        printf("WARN: meta slot %c crc mismatch: calc=0x%08x img=0x%08x\n",
-               slot, crc_cal, crc_img);
-        ret = -1;
-        goto out;
-    }
-
-    *pver = meta->version;
-    *pvalid = true;
-
-out:
-    return ret;
-}
-
-static char k230_select_boot_slot(void)
-{
-    uint32_t ver_a = 0, ver_b = 0;
-    bool valid_a = false, valid_b = false;
-    char active = 'A';
-
-    if (k230_meta_read_slot('A', &ver_a, &valid_a))
-        valid_a = 0;
-    if (k230_meta_read_slot('B', &ver_b, &valid_b))
-        valid_b = 0;
-
-    if (!valid_a && !valid_b) {
-        goto out;
-    }
-
-    if (valid_a && !valid_b) {
-        active = 'A';
-    } else if (!valid_a && valid_b) {
-        active = 'B';
-    } else {
-        if (ver_a == ver_b)
-            active = 'A';
-        else if (ver_a > ver_b)
-            active = 'A';
-        else
-            active = 'B';
-
-        if ((ver_a > ver_b ? (ver_a - ver_b) : (ver_b - ver_a)) > 1) {
-            printf("WARN: slot version gap too large: A=0x%x B=0x%x\n",
-                   ver_a, ver_b);
-        }
-    }
-
-out:
-    return active;
 }
 
 static uint get_gunzip_dest_length(const u8 *zipped_data, uint zipped_len)
@@ -1093,61 +1242,167 @@ out:
     return image_get_load(pUh);
 }
 
-static int k230_load_img(void)
-{
-    uint l_addr;
-    char slot = k230_select_boot_slot();
-    int cnt = 0;
+struct k230_loaded_slot {
+    int core0_idx;
+    int core1_idx;
+    uint32_t core0_addr;
+    uint32_t core1_addr;
+    uint64_t rtapp_addr;
+    uint64_t rtapp_size;
+    uint64_t rtapp_loaded;
+};
 
-retry:
-    cnt++;
+static int k230_load_slot_images(uint8_t slot_idx, struct k230_loaded_slot *out)
+{
+    char slot = (slot_idx == 1) ? 'B' : 'A';
+    uint l_addr;
+
+    memset(out, 0, sizeof(*out));
+    out->core0_idx = -1;
+    out->core1_idx = -1;
+
+    /* Reset global rtapp state before attempting this slot */
+    rtapp_load_addr = 0;
+    rtapp_size = 0;
+    rttapp_loaded = 0;
 
     for (int i = 0; i < toc.entry_count; i++) {
         struct k230_toc_entry *e = &toc.entries[i];
-        bool _boot = false;
 
         if (!e->load)
             continue;
 
-        if (e->boot) {
-            e->boot &= ~K230_BOOT_FLAG_MASK;
-            _boot = true;
-        }
-
         if (0 == strncmp(e->name, "rtt_a", sizeof(e->name)) ||
             0 == strncmp(e->name, "rtapp_a", sizeof(e->name))) {
-            if (slot == 'B') {
+            if (slot == 'B')
                 continue;
-            }
         } else if (0 == strncmp(e->name, "rtt_b", sizeof(e->name)) ||
                    0 == strncmp(e->name, "rtapp_b", sizeof(e->name))) {
-            if (slot == 'A') {
+            if (slot == 'A')
                 continue;
-            }
         }
 
         l_addr = _k230_load_img(e->name, e->offset, e->size);
         if (l_addr == INVALID_LOAD_ADDR) {
-            printf("%s: load %s failed on slot %c, try slot %c\n",
-                   __func__, e->name, slot, ((slot == 'A') ? 'B': 'A'));
-
-            if (cnt == 1) {
-                slot = (slot == 'A') ? 'B' : 'A';
-                goto retry;
-            }
-
-            /* 第二次尝试仍失败，放弃启动 */
+            printf("%s: load %s failed on slot %c\n", __func__, e->name, slot);
             return -1;
         }
 
-        e->load_addr = l_addr;
+        if (e->boot & K230_BOOT_FLAG_MASK) {
+            int core_num = (e->boot & K230_BOOT_CORE_MASK) >> K230_BOOT_CORE_SHIFT;
 
-        if (_boot) {
-            e->boot |= K230_BOOT_FLAG_MASK;
+            if (core_num == 0) {
+                out->core0_idx = i;
+                out->core0_addr = l_addr;
+            } else if (core_num == 1) {
+                out->core1_idx = i;
+                out->core1_addr = l_addr;
+            }
         }
     }
 
+    if (out->core0_idx < 0 && out->core1_idx < 0) {
+        printf("%s: no bootable image found for slot %c\n", __func__, slot);
+        return -1;
+    }
+
+    out->rtapp_addr = rtapp_load_addr;
+    out->rtapp_size = rtapp_size;
+    out->rtapp_loaded = rttapp_loaded;
     return 0;
+}
+
+static void k230_commit_loaded_slot(const struct k230_loaded_slot *loaded)
+{
+    /* Commit loaded slot boot entries cleanly without stale flags */
+    for (int i = 0; i < toc.entry_count; i++)
+        toc.entries[i].boot &= ~K230_BOOT_FLAG_MASK;
+
+    if (loaded->core0_idx >= 0) {
+        toc.entries[loaded->core0_idx].load_addr = loaded->core0_addr;
+        toc.entries[loaded->core0_idx].boot |= K230_BOOT_FLAG_MASK;
+    }
+    if (loaded->core1_idx >= 0) {
+        toc.entries[loaded->core1_idx].load_addr = loaded->core1_addr;
+        toc.entries[loaded->core1_idx].boot |= K230_BOOT_FLAG_MASK;
+    }
+    rtapp_load_addr = loaded->rtapp_addr;
+    rtapp_size = loaded->rtapp_size;
+    rttapp_loaded = loaded->rtapp_loaded;
+}
+
+static int k230_load_img(void)
+{
+    struct k230_ota_storage_ops ota_ops;
+    struct k230_ota_ctx ota_ctx;
+    struct k230_loaded_slot loaded;
+    unsigned int tried = 0;
+    int unrecorded = -1; /* trial slot that loaded but whose attempt was not recorded */
+    int first;
+    uint8_t cand;
+
+    g_boot_ota_tag_valid = false;
+    memset(&g_boot_ota_tag, 0, sizeof(g_boot_ota_tag));
+
+    k230_fill_ota_storage_ops(&ota_ops);
+    k230_ota_init(&ota_ctx, &ota_ops);
+    first = k230_ota_select_initial_slot(&ota_ctx);
+    if (first < 0) {
+        k230_ota_flush_on_abort(&ota_ctx);
+        return -1;
+    }
+    cand = (uint8_t)first;
+
+    for (;;) {
+        tried |= 1u << cand;
+
+        if (k230_load_slot_images(cand, &loaded) == 0) {
+            uint8_t peer = cand ^ 1u;
+            bool arm_wdt = false;
+
+            if ((int)cand == unrecorded) {
+                printf("K230 boot: booting slot %c without WDT0 (trial not recorded)\n",
+                       cand ? 'B' : 'A');
+            } else if (k230_ota_prepare_boot(&ota_ctx, cand, &arm_wdt) != 0) {
+                /*
+                 * The trial attempt could not be recorded, so a hang in this
+                 * slot would reboot into it forever. Prefer a bootable peer;
+                 * otherwise boot it once without the watchdog.
+                 */
+                if (!(tried & (1u << peer)) && k230_ota_slot_bootable(&ota_ctx, peer)) {
+                    printf("K230 boot: cannot record trial of slot %c, booting %c\n",
+                           cand ? 'B' : 'A', peer ? 'B' : 'A');
+                    ota_ctx.boot_reason = OTA_BOOT_REASON_FALLBACK_LOAD_ERR;
+                    unrecorded = cand;
+                    cand = peer;
+                    continue;
+                }
+                printf("K230 boot: cannot record trial of slot %c, booting it without WDT0\n",
+                       cand ? 'B' : 'A');
+                arm_wdt = false;
+            }
+
+            k230_commit_loaded_slot(&loaded);
+            k230_ota_finish_boot(&ota_ctx, cand, arm_wdt, &g_boot_ota_tag);
+            g_boot_ota_tag_valid = true;
+            return 0;
+        }
+
+        {
+            int next = k230_ota_on_load_failed(&ota_ctx, cand);
+
+            if (next >= 0 && next == unrecorded) {
+                cand = (uint8_t)next; /* peer failed too: fall back to the loadable trial slot */
+                continue;
+            }
+            if (next < 0 || (tried & (1u << next)))
+                break;
+            cand = (uint8_t)next;
+        }
+    }
+
+    k230_ota_flush_on_abort(&ota_ctx);
+    return -1;
 }
 
 static void k230_boot_core(int core, ulong run_addr)
@@ -1187,6 +1442,9 @@ static void k230_setup_user_tag(void)
     setup_k230_ddr_size_tag(g_dram_size);
     if(rttapp_loaded) {
         setup_k230_rtapp_tag(rtapp_size, rtapp_load_addr);
+    }
+    if (g_boot_ota_tag_valid) {
+        setup_k230_ota_tag(&g_boot_ota_tag);
     }
     setup_end_tag();
 }

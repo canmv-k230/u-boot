@@ -678,7 +678,15 @@ static bool spinand_isbad(struct nand_device *nand, const struct nand_pos *pos)
 	};
 
 	spinand_select_target(spinand, pos->target);
-	spinand_read_page(spinand, &req, false);
+	/*
+	 * A failed read leaves the marker zeroed, which reads as bad. Retry once
+	 * so a transient error does not make a good block look bad (and shift
+	 * the bad-block skipping of a region); a second failure still does.
+	 */
+	if (spinand_read_page(spinand, &req, false)) {
+		memset(marker, 0, sizeof(marker));
+		spinand_read_page(spinand, &req, false);
+	}
 	if (marker[0] != 0xff || marker[1] != 0xff)
 		return true;
 

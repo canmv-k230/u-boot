@@ -11,9 +11,7 @@ INSTALL_MAP = {
 
 # Files to install with target naming pattern
 FILES_TO_COPY = {
-    "u-boot.bin": "u-boot{suffix}.bin",
     "u-boot-spl.bin": "u-boot-spl{suffix}.bin",
-    "u-boot-spl-fastboot.bin": "u-boot-spl-fastboot{suffix}.bin",
 }
 
 def install_artifacts(source_dir, target_dir, delete_after=False):
