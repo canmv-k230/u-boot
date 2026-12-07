@@ -78,6 +78,11 @@ config TARGET_K230D_CANMV_MINI
 	select DDR_K230D
 	select SYS_CACHE_SHIFT_6
 
+config TARGET_K230D_CANMV_TRAIL_CAMERA
+	bool "Support k230D_CANMV(TRAIL_CAMERA)"
+	select DDR_K230D
+	select SYS_CACHE_SHIFT_6
+
 config TARGET_K230D_Y35
 	bool "Support k230D_Y35"
 	select DDR_K230D
@@ -178,6 +183,7 @@ source "board/kendryte/k230_canmv_gt6700/Kconfig"
 source "board/kendryte/k230d_canmv_bpi_zero/Kconfig"
 source "board/kendryte/k230d_canmv_junroc_ai_cam/Kconfig"
 source "board/kendryte/k230d_canmv_mini/Kconfig"
+source "board/kendryte/k230d_canmv_trail_camera/Kconfig"
 source "board/kendryte/k230d_y35/Kconfig"
 source "board/kendryte/k230_canmv_v3p0/Kconfig"
 source "board/kendryte/k230_canmv_dongshanpi/Kconfig"
